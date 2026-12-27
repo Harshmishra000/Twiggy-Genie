@@ -1,6 +1,7 @@
 import os
 import json
 import re
+import logging
 import httpx2
 
 from dotenv import load_dotenv
