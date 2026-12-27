@@ -169,6 +169,12 @@ function ImageCredit({ cacheKey, dishName, cuisine }) {
   )
 }
 
+function canApplyOrderHistoryResponse(requestId, activeRequestId, requestToken, activeToken) {
+  return Boolean(requestToken)
+    && requestId === activeRequestId
+    && requestToken === activeToken
+}
+
 function dishType(dish) {
   const type = String(dish?.veg_type || '').trim().toLowerCase()
   if (type === 'veg') return { label: 'Vegetarian', className: 'veg' }
@@ -194,6 +200,10 @@ function App() {
   const [input, setInput] = useState('')
   const [cart, setCart] = useState([])
   const [cartTotal, setCartTotal] = useState(0)
+  const [orderHistory, setOrderHistory] = useState([])
+  const [orderHistoryLoading, setOrderHistoryLoading] = useState(false)
+  const [orderHistoryError, setOrderHistoryError] = useState('')
+  const orderHistoryRequestId = useRef(0)
   const [tools, setTools] = useState([])
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
@@ -325,9 +335,14 @@ function App() {
       setVegOnly(['veg', 'jain'].includes(String(data.diet || '').toLowerCase()))
       await Promise.all([loadCart(authToken), loadStoreData()])
     } catch {
+      orderHistoryRequestId.current += 1
       localStorage.removeItem('twiggy_token')
       setToken('')
       setUser(null)
+      setOrderHistory([])
+      setOrderHistoryLoading(false)
+      setOrderHistoryError('')
+      setActiveSection('home')
     }
   }, [apiRequest, loadCart, loadStoreData, token])
 
@@ -357,6 +372,11 @@ function App() {
         method: 'POST',
         body: JSON.stringify({ email, password })
       }, '')
+      orderHistoryRequestId.current += 1
+      setOrderHistory([])
+      setOrderHistoryLoading(false)
+      setOrderHistoryError('')
+      setActiveSection('home')
       localStorage.setItem('twiggy_token', data.token)
       setToken(data.token)
       setUser({
@@ -465,6 +485,37 @@ function App() {
     window.scrollTo({ top: 0, behavior: 'smooth' })
   }
 
+  async function showOrderHistory() {
+    const requestId = ++orderHistoryRequestId.current
+    const requestToken = token
+    const isCurrentRequest = () => canApplyOrderHistoryResponse(
+      requestId,
+      orderHistoryRequestId.current,
+      requestToken,
+      localStorage.getItem('twiggy_token')
+    )
+
+    setAssistantOpen(false)
+    setActiveSection('orders')
+    setOrderHistoryLoading(true)
+    setOrderHistoryError('')
+    window.scrollTo({ top: 0, behavior: 'smooth' })
+    try {
+      const data = await apiRequest('/api/orders', {}, requestToken)
+      if (isCurrentRequest()) {
+        setOrderHistory(Array.isArray(data.orders) ? data.orders : [])
+      }
+    } catch (err) {
+      if (isCurrentRequest()) {
+        setOrderHistoryError(err.message || 'We could not load your order history. Please try again.')
+      }
+    } finally {
+      if (requestId === orderHistoryRequestId.current) {
+        setOrderHistoryLoading(false)
+      }
+    }
+  }
+
   function showDishes() {
     setAssistantOpen(false)
     if (selectedRestaurant) {
@@ -500,12 +551,17 @@ function App() {
   }
 
   function logout() {
+    orderHistoryRequestId.current += 1
     localStorage.removeItem('twiggy_token')
     setToken('')
     setUser(null)
     setMessages([])
     setCart([])
     setCartTotal(0)
+    setOrderHistory([])
+    setOrderHistoryLoading(false)
+    setOrderHistoryError('')
+    setActiveSection('home')
     setTools([])
     setRestaurants([])
     setDishes([])
@@ -654,6 +710,7 @@ function App() {
           <button className={activeSection === 'home' ? 'nav-active' : ''} onClick={showRestaurants}>Discover</button>
           <button className={activeSection === 'menu' || activeSection === 'dish' ? 'nav-active' : ''} onClick={showDishes}>Explore menu</button>
           <button className={activeSection === 'assistant' ? 'nav-active' : ''} onClick={() => { setAssistantOpen(true); setActiveSection('assistant') }}>AI assistant</button>
+          <button className={activeSection === 'orders' ? 'nav-active' : ''} onClick={showOrderHistory}>Order History</button>
         </nav>
         <div className="topbar-actions">
           <button
@@ -668,11 +725,12 @@ function App() {
         <button className={activeSection === 'home' ? 'nav-active' : ''} onClick={showRestaurants}>⌂<span>Discover</span></button>
         <button className={activeSection === 'menu' || activeSection === 'dish' ? 'nav-active' : ''} onClick={showDishes}>▤<span>Menu</span></button>
         <button className={activeSection === 'assistant' ? 'nav-active' : ''} onClick={() => { setAssistantOpen(true); setActiveSection('assistant') }}>✦<span>Assistant</span></button>
+        <button className={activeSection === 'orders' ? 'nav-active' : ''} onClick={showOrderHistory} aria-label="Order History">▤<span>Orders</span></button>
         <button className={activeSection === 'cart' ? 'nav-active' : ''} onClick={showCart}>♧<span>Cart ({cart.length})</span></button>
       </nav>
 
       <div className="store-container">
-        {activeSection !== 'cart' && <section className="hero-section">
+        {activeSection !== 'cart' && activeSection !== 'orders' && <section className="hero-section">
           <div className="hero-content">
             <span className="eyebrow hero-eyebrow"><span className="status-dot" /> YOUR AI-POWERED FOOD COMPANION</span>
             <h1>Cravings meet<br /><em>intelligence.</em></h1>
@@ -779,6 +837,59 @@ function App() {
               </>
             ) : (
               <div className="empty-state"><span>♧</span><h3>Your cart is empty</h3><p>Add an item from a restaurant menu to get started.</p><button onClick={() => setActiveSection('home')}>Explore restaurants</button></div>
+            )}
+          </section>
+        ) : activeSection === 'orders' ? (
+          <section className="content-section order-history-page">
+            <div className="section-heading">
+              <div><span className="eyebrow">YOUR ACCOUNT</span><h2>Order History</h2><p>Review your past orders and their current status.</p></div>
+              <span className="result-count">{orderHistory.length} {orderHistory.length === 1 ? 'order' : 'orders'}</span>
+            </div>
+            {orderHistoryLoading ? (
+              <div className="loading-state">Loading your order history...</div>
+            ) : orderHistoryError ? (
+              <div className="store-alert" role="alert">
+                {orderHistoryError}
+                <button type="button" onClick={showOrderHistory}>Try again</button>
+              </div>
+            ) : orderHistory.length ? (
+              <div className="order-history-list">
+                {orderHistory.map(order => (
+                  <article className="order-history-card" key={order.order_id}>
+                    <div className="order-history-header">
+                      <div>
+                        <span className="eyebrow">ORDER</span>
+                        <h3>{order.order_id}</h3>
+                      </div>
+                      <span className="order-history-status">{order.status || 'Status unavailable'}</span>
+                    </div>
+                    <p className="order-history-date">
+                      {order.created_at && !Number.isNaN(new Date(order.created_at).getTime())
+                        ? new Date(order.created_at).toLocaleString()
+                        : 'Date unavailable'}
+                    </p>
+                    <ul className="order-history-items">
+                      {(Array.isArray(order.items) ? order.items : []).map((item, index) => (
+                        <li key={item.dish_id || `${item.name || 'item'}-${index}`}>
+                          <span>{item.name || 'Order item'} × {item.quantity || 1}</span>
+                          <strong>{currency(item.item_total ?? (Number(item.price) || 0) * (Number(item.quantity) || 1))}</strong>
+                        </li>
+                      ))}
+                    </ul>
+                    <div className="order-history-total">
+                      <span>Total</span>
+                      <strong>{currency(order.total_price)}</strong>
+                    </div>
+                  </article>
+                ))}
+              </div>
+            ) : (
+              <div className="empty-state">
+                <span>▤</span>
+                <h3>No orders yet</h3>
+                <p>Your completed orders will appear here.</p>
+                <button type="button" onClick={showRestaurants}>Explore restaurants</button>
+              </div>
             )}
           </section>
         ) : activeSection === 'menu' && selectedRestaurant ? (

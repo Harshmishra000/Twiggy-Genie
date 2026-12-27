@@ -1586,6 +1586,32 @@ def place_order(
     }
 
 
+@app.get("/api/orders")
+def list_orders(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    orders = db.query(Order).filter(
+        Order.user_id == current_user.user_id
+    ).order_by(
+        Order.created_at.desc(),
+        Order.id.desc(),
+    ).all()
+
+    return {
+        "orders": [
+            {
+                "order_id": order.order_id,
+                "items": order.items,
+                "total_price": order.total_price,
+                "status": order.status,
+                "created_at": order.created_at,
+            }
+            for order in orders
+        ]
+    }
+
+
 @app.get("/api/orders/{order_id}")
 def track_order(
     order_id: str,
