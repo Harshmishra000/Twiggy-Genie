@@ -844,8 +844,21 @@ def register_restaurant_search(arguments, profile_city, searched_queries):
 
 
 def enforce_dish_search_arguments(tool_name, arguments, message):
-    """Keep dish requests as menu filters, not guessed restaurant cuisines."""
+    """Keep diet labels out of cuisine filters and dish names in menu filters."""
     updated = dict(arguments)
+    if tool_name == "search_restaurants":
+        cuisine = updated.get("cuisine")
+        if isinstance(cuisine, str):
+            cuisine_key = re.sub(r"[\s_-]+", " ", cuisine.strip().lower())
+            if cuisine_key in {
+                "veg", "vegetarian", "nonveg", "non veg", "non vegetarian",
+                "vegan", "plant based", "jain", "eggetarian",
+            }:
+                # The restaurant API's cuisine parameter is an exact cuisine
+                # category filter. Diet is enforced from the authenticated
+                # profile and request-specific menu filters, not this field.
+                updated["cuisine"] = None
+
     match = re.search(
         r"\b(?:find|search(?:\s+for)?|look(?:ing)?\s+for)\s+"
         r"(?:me\s+)?(?:a\s+|an\s+|the\s+)?(.+?)"

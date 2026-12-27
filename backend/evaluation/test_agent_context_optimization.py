@@ -3,13 +3,14 @@ import os
 import unittest
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 os.environ.setdefault("ADMIN_API_KEY", "unit-test-admin-key")
 os.environ.setdefault("INTERNAL_API_KEY", "unit-test-internal-key")
 os.environ.setdefault("GROQ_API_KEY", "unit-test-groq-key")
 
 from backend.app.services import agent as agent_module
+from backend.app import main as api_main
 
 
 class AgentContextOptimizationTests(unittest.TestCase):
@@ -87,6 +88,40 @@ class AgentContextOptimizationTests(unittest.TestCase):
             "Can I get Paneer?",
         ):
             self.assertEqual(agent_module.select_tools_for_request(tools, request), tools)
+
+    def test_diet_labels_are_never_passed_as_restaurant_cuisine(self):
+        for diet_label in (
+            "veg", "vegetarian", "nonveg", "non-veg", "vegan", "Jain", "eggetarian"
+        ):
+            normalized = agent_module.enforce_dish_search_arguments(
+                "search_restaurants", {"cuisine": diet_label}, "Find vegetarian restaurants"
+            )
+            self.assertIsNone(normalized["cuisine"], diet_label)
+        cuisine = agent_module.enforce_dish_search_arguments(
+            "search_restaurants", {"cuisine": "South Indian"},
+            "Find South Indian restaurants",
+        )
+        self.assertEqual(cuisine["cuisine"], "South Indian")
+
+    def test_vegetarian_search_does_not_filter_cuisine_column(self):
+        first_city = api_main.data["restaurants"][0]["city"]
+        user = SimpleNamespace(
+            user_id="test-user", diet="veg", allergens=[], budget=500
+        )
+        db = Mock()
+        db.query.return_value.filter.return_value.first.return_value = None
+        normalized = agent_module.enforce_dish_search_arguments(
+            "search_restaurants", {"cuisine": "vegetarian"},
+            "Find vegetarian restaurants",
+        )
+        result = api_main.search_restaurants(
+            city=first_city, cuisine=normalized["cuisine"], current_user=user, db=db
+        )
+        self.assertIsNone(normalized["cuisine"])
+        self.assertGreater(result["total"], 0)
+        self.assertNotIn("vegetarian", {
+            restaurant["cuisine"].lower() for restaurant in result["restaurants"]
+        })
 
     def test_history_keeps_current_exchange_and_older_safety_constraints(self):
         history = [
