@@ -1184,15 +1184,41 @@ async def run_agent(
                 latest_cart_output = None
 
                 for _ in range(6):
-                    response = await client.chat.completions.create(
-                        model=GROQ_MODEL,
-                        messages=messages,
-                        tools=available_tools,
-                        tool_choice=(
-                            "none" if force_final_response else "auto"
-                        ),
-                        temperature=0.2
-                    )
+                    try:
+                        response = await client.chat.completions.create(
+                            model=GROQ_MODEL,
+                            messages=messages,
+                            tools=available_tools,
+                            tool_choice=(
+                                "none" if force_final_response else "auto"
+                            ),
+                            temperature=0.2
+                        )
+                    except Exception as exc:
+                        if getattr(exc, "status_code", None) == 429:
+                            response_obj = getattr(exc, "response", None)
+                            headers = response_obj.headers if response_obj else {}
+
+                            safe_headers = {
+                                key: headers.get(key)
+                                for key in (
+                                    "retry-after",
+                                    "x-ratelimit-limit-requests",
+                                    "x-ratelimit-remaining-requests",
+                                    "x-ratelimit-reset-requests",
+                                    "x-ratelimit-limit-tokens",
+                                    "x-ratelimit-remaining-tokens",
+                                    "x-ratelimit-reset-tokens",
+                                )
+                            }
+
+                            import logging
+                            logging.getLogger("twiggy.agent").error(
+                                "Groq rate limit diagnostics: %s",
+                                safe_headers
+                            )
+
+                        raise
 
                     assistant_message = response.choices[0].message
 
