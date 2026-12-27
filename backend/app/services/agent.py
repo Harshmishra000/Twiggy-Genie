@@ -22,6 +22,93 @@ API_BASE_URL = os.getenv("API_BASE_URL", "http://127.0.0.1:8000")
 MCP_SERVER_URL = os.getenv("MCP_SERVER_URL", "http://127.0.0.1:8001/mcp")
 
 
+def _safe_diagnostic_text(value, max_length=400):
+    if not isinstance(value, str):
+        return None
+
+    safe = re.sub(
+        r"(?i)\bBearer\s+[A-Za-z0-9._~+/-]+=*",
+        "Bearer [REDACTED]",
+        value,
+    )
+    safe = re.sub(r"\bgsk_[A-Za-z0-9_-]+", "[REDACTED_KEY]", safe)
+    safe = re.sub(
+        r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b",
+        "[REDACTED_EMAIL]",
+        safe,
+    )
+    return safe[:max_length]
+
+
+def groq_error_details(error):
+    """Extract only safe structured details from an upstream API error."""
+    body = getattr(error, "body", None)
+    error_data = body.get("error", body) if isinstance(body, dict) else None
+
+    code = None
+    message = None
+    if isinstance(error_data, dict):
+        code = error_data.get("code") or error_data.get("type")
+        message = error_data.get("message")
+    elif isinstance(error_data, str):
+        message = error_data
+    if message is None and isinstance(body, dict):
+        message = body.get("message")
+
+    response = getattr(error, "response", None)
+    response_headers = getattr(response, "headers", {}) or {}
+    request_id = (
+        getattr(error, "request_id", None)
+        or response_headers.get("x-request-id")
+        or response_headers.get("request-id")
+        or response_headers.get("x-groq-request-id")
+    )
+
+    return {
+        "code": _safe_diagnostic_text(str(code)) if code is not None else None,
+        "message": _safe_diagnostic_text(message),
+        "request_id": _safe_diagnostic_text(str(request_id)) if request_id else None,
+    }
+
+
+def safe_rate_limit_headers(response):
+    headers = getattr(response, "headers", {}) or {}
+    names = (
+        "retry-after",
+        "x-ratelimit-limit-requests",
+        "x-ratelimit-remaining-requests",
+        "x-ratelimit-reset-requests",
+        "x-ratelimit-limit-tokens",
+        "x-ratelimit-remaining-tokens",
+        "x-ratelimit-reset-tokens",
+    )
+    return {
+        name: _safe_diagnostic_text(str(headers[name]), max_length=100)
+        for name in names
+        if headers.get(name) is not None
+    }
+
+
+def record_completion_usage(totals, response):
+    """Accumulate provider-reported token usage without retaining prompt text."""
+    usage = getattr(response, "usage", None)
+
+    def nonnegative_int(name):
+        value = getattr(usage, name, None)
+        return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
+
+    prompt_tokens = nonnegative_int("prompt_tokens")
+    completion_tokens = nonnegative_int("completion_tokens")
+    total_tokens = nonnegative_int("total_tokens")
+    if total_tokens == 0:
+        total_tokens = prompt_tokens + completion_tokens
+
+    totals["prompt_tokens"] += prompt_tokens
+    totals["completion_tokens"] += completion_tokens
+    totals["total_tokens"] += total_tokens
+    return totals
+
+
 SYSTEM_PROMPT = """
 You are Twiggy Genie, an intelligent food ordering assistant.
 Use MCP tools for all restaurant, menu, cart and order operations.
@@ -1182,8 +1269,15 @@ async def run_agent(
                 force_final_response = False
                 cart_mutated = False
                 latest_cart_output = None
+                completion_call_count = 0
+                completion_usage_totals = {
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "total_tokens": 0,
+                }
 
-                for _ in range(6):
+                for completion_iteration in range(1, 7):
+                    completion_call_count += 1
                     try:
                         response = await client.chat.completions.create(
                             model=GROQ_MODEL,
@@ -1197,28 +1291,36 @@ async def run_agent(
                     except Exception as exc:
                         if getattr(exc, "status_code", None) == 429:
                             response_obj = getattr(exc, "response", None)
-                            headers = response_obj.headers if response_obj else {}
-
-                            safe_headers = {
-                                key: headers.get(key)
-                                for key in (
-                                    "retry-after",
-                                    "x-ratelimit-limit-requests",
-                                    "x-ratelimit-remaining-requests",
-                                    "x-ratelimit-reset-requests",
-                                    "x-ratelimit-limit-tokens",
-                                    "x-ratelimit-remaining-tokens",
-                                    "x-ratelimit-reset-tokens",
-                                )
-                            }
-
-                            import logging
+                            details = groq_error_details(exc)
                             logging.getLogger("twiggy.agent").error(
-                                "Groq rate limit diagnostics: %s",
-                                safe_headers
+                                "Groq rate limit iteration=%d completion_calls=%d "
+                                "request_id=%s error_code=%s upstream_message=%s "
+                                "rate_headers=%s prompt_tokens_total=%d "
+                                "completion_tokens_total=%d total_tokens=%d",
+                                completion_iteration,
+                                completion_call_count,
+                                details["request_id"],
+                                details["code"],
+                                details["message"],
+                                safe_rate_limit_headers(response_obj),
+                                completion_usage_totals["prompt_tokens"],
+                                completion_usage_totals["completion_tokens"],
+                                completion_usage_totals["total_tokens"],
                             )
 
                         raise
+
+                    record_completion_usage(completion_usage_totals, response)
+                    logging.getLogger("twiggy.agent").info(
+                        "Groq completion usage iteration=%d completion_calls=%d "
+                        "prompt_tokens_total=%d completion_tokens_total=%d "
+                        "total_tokens=%d",
+                        completion_iteration,
+                        completion_call_count,
+                        completion_usage_totals["prompt_tokens"],
+                        completion_usage_totals["completion_tokens"],
+                        completion_usage_totals["total_tokens"],
+                    )
 
                     assistant_message = response.choices[0].message
 
