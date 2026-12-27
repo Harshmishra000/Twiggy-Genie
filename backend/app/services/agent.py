@@ -114,11 +114,51 @@ def completion_context_metrics(messages, tools):
     """Return content-free request-size diagnostics for one completion call."""
     message_chars = len(json.dumps(messages, ensure_ascii=False, separators=(",", ":")))
     tool_schema_chars = len(json.dumps(tools, ensure_ascii=False, separators=(",", ":")))
+    system_chars = sum(
+        len(item.get("content", ""))
+        for item in messages
+        if item.get("role") == "system" and isinstance(item.get("content"), str)
+    )
+    current_user_index = next(
+        (
+            index
+            for index in range(len(messages) - 1, -1, -1)
+            if messages[index].get("role") == "user"
+        ),
+        None,
+    )
+    user_chars = (
+        len(messages[current_user_index].get("content", ""))
+        if current_user_index is not None
+        and isinstance(messages[current_user_index].get("content"), str)
+        else 0
+    )
+    history_chars = sum(
+        len(item.get("content", ""))
+        for index, item in enumerate(messages)
+        if current_user_index is not None
+        and index < current_user_index
+        and item.get("role") in {"user", "assistant"}
+        and isinstance(item.get("content"), str)
+    )
+    assistant_text_chars = sum(
+        len(item.get("content", ""))
+        for index, item in enumerate(messages)
+        if current_user_index is not None
+        and index > current_user_index
+        and item.get("role") == "assistant"
+        and isinstance(item.get("content"), str)
+    )
     conversation_chars = sum(
         len(item.get("content", ""))
         for item in messages
         if item.get("role") in {"user", "assistant"}
         and isinstance(item.get("content"), str)
+    )
+    assistant_tool_call_chars = sum(
+        len(json.dumps(item.get("tool_calls", []), ensure_ascii=False, separators=(",", ":")))
+        for item in messages
+        if item.get("role") == "assistant" and item.get("tool_calls")
     )
     tool_result_chars = sum(
         len(item.get("content", ""))
@@ -130,7 +170,12 @@ def completion_context_metrics(messages, tools):
     return {
         "message_count": len(messages),
         "message_chars": message_chars,
+        "system_chars": system_chars,
+        "history_chars": history_chars,
+        "user_chars": user_chars,
         "conversation_chars": conversation_chars,
+        "assistant_text_chars": assistant_text_chars,
+        "assistant_tool_call_chars": assistant_tool_call_chars,
         "tool_result_chars": tool_result_chars,
         "tool_schema_chars": tool_schema_chars,
         "request_chars": request_chars,
@@ -1584,6 +1629,14 @@ async def run_agent(
                     tool.get("function", {}).get("name")
                     for tool in request_tools
                 }
+                read_only_browse = (
+                    bool(request_tool_names & {"search_restaurants", "get_menu"})
+                    and request_tool_names.issubset({
+                        "search_restaurants", "get_menu", "set_cart_budget"
+                    })
+                    and not has_explicit_cart_action(message)
+                    and not has_explicit_order_intent(message)
+                )
 
                 searched_restaurant_ids = set()
                 searched_restaurant_queries = set()
@@ -1606,13 +1659,20 @@ async def run_agent(
                         "Groq request context iteration=%d completion_calls=%d "
                         "messages=%d request_chars=%d "
                         "estimated_prompt_tokens_char_div4=%d "
-                        "conversation_chars=%d tool_result_chars=%d "
+                        "system_chars=%d history_chars=%d user_chars=%d "
+                        "assistant_text_chars=%d assistant_tool_call_chars=%d conversation_chars=%d "
+                        "tool_result_chars=%d "
                         "tool_schema_chars=%d tools=%d",
                         completion_iteration,
                         completion_call_count,
                         context_metrics["message_count"],
                         context_metrics["request_chars"],
                         context_metrics["estimated_prompt_tokens_char_div4"],
+                        context_metrics["system_chars"],
+                        context_metrics["history_chars"],
+                        context_metrics["user_chars"],
+                        context_metrics["assistant_text_chars"],
+                        context_metrics["assistant_tool_call_chars"],
                         context_metrics["conversation_chars"],
                         context_metrics["tool_result_chars"],
                         context_metrics["tool_schema_chars"],
@@ -1639,7 +1699,9 @@ async def run_agent(
                                 "rate_headers=%s prompt_tokens_total=%d "
                                 "completion_tokens_total=%d total_tokens=%d "
                                 "estimated_prompt_tokens_char_div4=%d request_chars=%d "
-                                "tool_result_chars=%d tool_schema_chars=%d",
+                                "system_chars=%d history_chars=%d user_chars=%d "
+                                "assistant_text_chars=%d assistant_tool_call_chars=%d tool_result_chars=%d "
+                                "tool_schema_chars=%d",
                                 completion_iteration,
                                 completion_call_count,
                                 details["request_id"],
@@ -1651,6 +1713,11 @@ async def run_agent(
                                 completion_usage_totals["total_tokens"],
                                 context_metrics["estimated_prompt_tokens_char_div4"],
                                 context_metrics["request_chars"],
+                                context_metrics["system_chars"],
+                                context_metrics["history_chars"],
+                                context_metrics["user_chars"],
+                                context_metrics["assistant_text_chars"],
+                                context_metrics["assistant_tool_call_chars"],
                                 context_metrics["tool_result_chars"],
                                 context_metrics["tool_schema_chars"],
                             )
@@ -1982,6 +2049,7 @@ async def run_agent(
                                 tool_name == "get_menu"
                                 and not has_error
                                 and len(searched_restaurant_ids) >= 3
+                                and not read_only_browse
                             ):
                                 final_reply = build_menu_alternatives_reply(
                                     all_executed_tools,
@@ -2033,6 +2101,28 @@ async def run_agent(
                                 message,
                             ),
                         })
+
+                    if read_only_browse:
+                        deterministic_reply = build_menu_alternatives_reply(
+                            all_executed_tools,
+                            message,
+                            budget_context["effective_budget"],
+                            budget_context["current_cart_total"],
+                        )
+                        if deterministic_reply:
+                            all_executed_tools.append({
+                                "name": "deterministic_menu_summary",
+                                "result": "Built from successful MCP menu results.",
+                            })
+                            logging.getLogger("twiggy.agent").info(
+                                "Deterministic browse response completion_calls=%d "
+                                "full_tool_results_retained=true",
+                                completion_call_count,
+                            )
+                            return {
+                                "reply": deterministic_reply,
+                                "tool_calls": all_executed_tools,
+                            }
 
                 if cart_mutated:
                     cart_result = await session.call_tool("view_cart", {})
