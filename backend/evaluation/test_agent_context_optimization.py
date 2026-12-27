@@ -307,7 +307,9 @@ class AgentRunContextOptimizationTests(unittest.IsolatedAsyncioTestCase):
         function = SimpleNamespace(name=name, arguments="{}")
         return SimpleNamespace(id="call-1", function=function)
 
-    def make_completion_response(self, name=None, content=None):
+    def make_completion_response(
+        self, name=None, content=None, finish_reason=None, usage=None
+    ):
         tool_calls = [self.make_tool_call(name)] if name else []
         dumped_calls = [{
             "id": call.id,
@@ -321,11 +323,17 @@ class AgentRunContextOptimizationTests(unittest.IsolatedAsyncioTestCase):
                 "role": "assistant", "content": content, "tool_calls": dumped_calls
             },
         )
-        return SimpleNamespace(choices=[SimpleNamespace(message=assistant)], usage=None)
+        return SimpleNamespace(
+            choices=[SimpleNamespace(
+                message=assistant,
+                finish_reason=finish_reason or ("tool_calls" if name else "stop"),
+            )],
+            usage=usage,
+        )
 
     async def run_mock_agent(
         self, user_message, first_tool, cart_result, final_response=None,
-        tool_results=None, second_tool=None,
+        tool_results=None, second_tool=None, completion_responses=None,
     ):
         mcp_names = (
             "search_restaurants", "get_menu", "view_cart", "add_to_cart",
@@ -335,11 +343,14 @@ class AgentRunContextOptimizationTests(unittest.IsolatedAsyncioTestCase):
             name=name, description="tool", input_schema={"type": "object", "properties": {}}
         ) for name in mcp_names]
         session = self.FakeSession(mcp_tools, cart_result, tool_results)
-        responses = [self.make_completion_response(first_tool)]
-        if second_tool is not None:
-            responses.append(self.make_completion_response(second_tool))
-        if final_response is not None:
-            responses.append(final_response)
+        if completion_responses is None:
+            responses = [self.make_completion_response(first_tool)]
+            if second_tool is not None:
+                responses.append(self.make_completion_response(second_tool))
+            if final_response is not None:
+                responses.append(final_response)
+        else:
+            responses = completion_responses
         groq = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(
             create=AsyncMock(side_effect=responses)
         )))
@@ -355,6 +366,7 @@ class AgentRunContextOptimizationTests(unittest.IsolatedAsyncioTestCase):
             patch.object(agent_module, "load_authenticated_agent_context", new=AsyncMock(return_value=(profile, budget))),
             patch.object(agent_module, "streamable_http_client", self.fake_stream),
             patch.object(agent_module, "ClientSession", return_value=session),
+            patch.object(agent_module, "GROQ_MODEL", "openai/gpt-oss-20b"),
         ):
             result = await agent_module.run_agent(user_message, "unit-token", [])
         return result, groq.chat.completions.create, session
@@ -372,6 +384,90 @@ class AgentRunContextOptimizationTests(unittest.IsolatedAsyncioTestCase):
         session.call_tool.assert_awaited_once_with("view_cart", {})
         self.assertIn("Idli", result["reply"])
         self.assertIn("Cart total", result["reply"])
+        self.assertEqual(
+            create.await_args.kwargs["max_completion_tokens"],
+            agent_module.GROQ_GPT_OSS_20B_MAX_COMPLETION_TOKENS,
+        )
+
+    async def test_multi_iteration_logs_per_call_and_cumulative_usage_without_content(self):
+        search_result = SimpleNamespace(
+            is_error=False,
+            content=[SimpleNamespace(text=json.dumps({
+                "city": "Pune", "restaurants": [{"id": "R001", "name": "Test"}],
+            }))],
+        )
+        menu_result = SimpleNamespace(
+            is_error=False,
+            content=[SimpleNamespace(text=json.dumps({
+                "restaurant": "Test", "restaurant_id": "R001", "menu": [],
+            }))],
+        )
+        final = self.make_completion_response(
+            content="Here are the options.",
+            usage=SimpleNamespace(prompt_tokens=17, completion_tokens=9, total_tokens=26),
+        )
+        responses = [
+            self.make_completion_response(
+                "search_restaurants",
+                usage=SimpleNamespace(prompt_tokens=101, completion_tokens=12, total_tokens=113),
+            ),
+            self.make_completion_response(
+                "get_menu",
+                usage=SimpleNamespace(prompt_tokens=129, completion_tokens=19, total_tokens=148),
+            ),
+            final,
+        ]
+        with self.assertLogs("twiggy.agent", level="INFO") as captured:
+            result, create, _ = await self.run_mock_agent(
+                "Please add Paneer and deliver to 123 Example Road",
+                None,
+                search_result,
+                tool_results={
+                    "search_restaurants": search_result,
+                    "get_menu": menu_result,
+                },
+                completion_responses=responses,
+            )
+
+        self.assertIn("Here are the options", result["reply"])
+        self.assertEqual(create.await_count, 3)
+        self.assertTrue(all(
+            call.kwargs["max_completion_tokens"] == (
+                agent_module.GROQ_GPT_OSS_20B_MAX_COMPLETION_TOKENS
+            )
+            for call in create.await_args_list
+        ))
+        logs = "\n".join(captured.output)
+        self.assertIn("iteration=1", logs)
+        self.assertIn("iteration=2", logs)
+        self.assertIn("iteration=3", logs)
+        self.assertIn("prompt_tokens_call=17", logs)
+        self.assertIn("completion_tokens_call=9", logs)
+        self.assertIn("total_tokens=287", logs)
+        self.assertIn("message_context_chars=", logs)
+        self.assertIn("tool_schema_chars=", logs)
+        self.assertNotIn("123 Example Road", logs)
+
+    async def test_token_limit_discards_incomplete_tool_call_safely(self):
+        unused = SimpleNamespace(is_error=False, content=[])
+        truncated = self.make_completion_response(
+            "place_order", finish_reason="length",
+            usage=SimpleNamespace(
+                prompt_tokens=80,
+                completion_tokens=agent_module.GROQ_GPT_OSS_20B_MAX_COMPLETION_TOKENS,
+                total_tokens=80 + agent_module.GROQ_GPT_OSS_20B_MAX_COMPLETION_TOKENS,
+            ),
+        )
+        result, create, session = await self.run_mock_agent(
+            "Add Paneer to my cart", None, unused,
+            completion_responses=[truncated],
+        )
+
+        self.assertEqual(create.await_count, 1)
+        self.assertIn("response limit", result["reply"])
+        self.assertIn("No order was placed", result["reply"])
+        session.call_tool.assert_not_awaited()
+        self.assertEqual(result["tool_calls"], [])
 
     async def test_read_only_menu_browse_returns_deterministically_after_menu_tool(self):
         restaurants = {

@@ -18,6 +18,9 @@ load_dotenv()
 
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
+# GPT-OSS 20B supports max_completion_tokens. Keep enough room for ordinary
+# tool arguments and order summaries while bounding the TPM reservation.
+GROQ_GPT_OSS_20B_MAX_COMPLETION_TOKENS = 512
 
 API_BASE_URL = os.getenv("API_BASE_URL", "http://127.0.0.1:8000")
 MCP_SERVER_URL = os.getenv("MCP_SERVER_URL", "http://127.0.0.1:8001/mcp")
@@ -1687,7 +1690,16 @@ async def run_agent(
                             tool_choice=(
                                 "none" if force_final_response else "auto"
                             ),
-                            temperature=0.2
+                            temperature=0.2,
+                            **(
+                                {
+                                    "max_completion_tokens": (
+                                        GROQ_GPT_OSS_20B_MAX_COMPLETION_TOKENS
+                                    )
+                                }
+                                if GROQ_MODEL == "openai/gpt-oss-20b"
+                                else {}
+                            ),
                         )
                     except Exception as exc:
                         if getattr(exc, "status_code", None) == 429:
@@ -1698,7 +1710,11 @@ async def run_agent(
                                 "request_id=%s error_code=%s upstream_message=%s "
                                 "rate_headers=%s prompt_tokens_total=%d "
                                 "completion_tokens_total=%d total_tokens=%d "
+                                "prompt_tokens_call=unavailable "
+                                "completion_tokens_call=unavailable "
+                                "total_tokens_call=unavailable "
                                 "estimated_prompt_tokens_char_div4=%d request_chars=%d "
+                                "message_context_chars=%d "
                                 "system_chars=%d history_chars=%d user_chars=%d "
                                 "assistant_text_chars=%d assistant_tool_call_chars=%d tool_result_chars=%d "
                                 "tool_schema_chars=%d",
@@ -1713,6 +1729,7 @@ async def run_agent(
                                 completion_usage_totals["total_tokens"],
                                 context_metrics["estimated_prompt_tokens_char_div4"],
                                 context_metrics["request_chars"],
+                                context_metrics["message_chars"],
                                 context_metrics["system_chars"],
                                 context_metrics["history_chars"],
                                 context_metrics["user_chars"],
@@ -1725,13 +1742,22 @@ async def run_agent(
                         raise
 
                     record_completion_usage(completion_usage_totals, response)
+                    completion_choice = response.choices[0]
+                    finish_reason = getattr(
+                        completion_choice, "finish_reason", None
+                    )
                     logging.getLogger("twiggy.agent").info(
                         "Groq completion usage iteration=%d completion_calls=%d "
+                        "finish_reason=%s message_context_chars=%d "
+                        "tool_schema_chars=%d "
                         "prompt_tokens_total=%d completion_tokens_total=%d "
                         "total_tokens=%d prompt_tokens_call=%d "
                         "completion_tokens_call=%d",
                         completion_iteration,
                         completion_call_count,
+                        finish_reason or "unknown",
+                        context_metrics["message_chars"],
+                        context_metrics["tool_schema_chars"],
                         completion_usage_totals["prompt_tokens"],
                         completion_usage_totals["completion_tokens"],
                         completion_usage_totals["total_tokens"],
@@ -1739,7 +1765,24 @@ async def run_agent(
                         completion_usage_totals["completion_tokens"] - usage_before["completion_tokens"],
                     )
 
-                    assistant_message = response.choices[0].message
+                    if finish_reason == "length":
+                        logging.getLogger("twiggy.agent").warning(
+                            "Groq completion stopped at token limit iteration=%d "
+                            "completion_calls=%d; incomplete content was not processed",
+                            completion_iteration,
+                            completion_call_count,
+                        )
+                        return {
+                            "reply": (
+                                "I couldn't safely finish that response within "
+                                "the response limit. Please check your cart "
+                                "before retrying. No order was placed from this "
+                                "incomplete response."
+                            ),
+                            "tool_calls": all_executed_tools,
+                        }
+
+                    assistant_message = completion_choice.message
 
                     if not assistant_message.tool_calls:
                         if cart_mutated:
